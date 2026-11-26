@@ -54,7 +54,7 @@ public final class OverlayToggle {
                             .getMethod("asInterface", ibinder)
                             .invoke(null, wmBinder);
                     Class<?> iwm = Class.forName("android.view.IWindowManager");
-                    iwm.getMethod("setDisplayWindowingMode", int.class, int.class)
+                    iwm.getMethod("setWindowingMode", int.class, int.class)
                             .invoke(wm, 0, enabled ? 5 : 1);
                 }
             } catch (Throwable ignored) {

@@ -26,12 +26,8 @@ public final class TaskResize {
                             .getMethod("asInterface", ibinder)
                             .invoke(null, wmBinder);
                     Class<?> iwm = Class.forName("android.view.IWindowManager");
-                    int curMode = (Integer) iwm.getMethod("getDisplayWindowingMode", int.class)
-                            .invoke(wm, 0);
-                    if (curMode != 5) {
-                        iwm.getMethod("setDisplayWindowingMode", int.class, int.class)
-                                .invoke(wm, 0, 5);
-                    }
+                    iwm.getMethod("setWindowingMode", int.class, int.class)
+                            .invoke(wm, 0, 5);
                 }
             } catch (Throwable ignored) {
             }
