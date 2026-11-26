@@ -198,6 +198,7 @@ if has_stage protocols; then
     gen fractional-scale-v1               "$WP/staging/fractional-scale/fractional-scale-v1.xml"
     gen idle-inhibit-unstable-v1          "$WP/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml"
     gen xdg-decoration-unstable-v1        "$WP/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
+    gen cursor-shape-v1                   "$WP/staging/cursor-shape/cursor-shape-v1.xml"
     echo "  $(ls "$G" | wc -l) files"
 fi
 
