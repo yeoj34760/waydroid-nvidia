@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="desktop_mode_pinned_header_height">0dp</dimen>
+    <dimen name="freeform_decor_caption_height">0dp</dimen>
+    <dimen name="desktop_mode_fullscreen_decor_caption_height">0dp</dimen>
+    <dimen name="desktop_windowing_freeform_rounded_corner_radius">0dp</dimen>
+    <dimen name="freeform_decor_shadow_focused_thickness">0dp</dimen>
+    <dimen name="freeform_decor_shadow_unfocused_thickness">0dp</dimen>
+</resources>

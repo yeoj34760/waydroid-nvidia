@@ -16,7 +16,12 @@ SIGNER=${APKSIGNER_JAR:-$TOOLS/lib/apksigner.jar}
     exit 1
 }
 mkdir -p "$OUT"
-"$AAPT2" compile --dir "$HERE/res" -o "$OUT/resources.zip"
+if "$AAPT2" dump resources "$FRAMEWORK" | grep -q "layout/decor_caption"; then
+    RES_DIR="$HERE/res"
+else
+    RES_DIR="$HERE/res-a17"
+fi
+"$AAPT2" compile --dir "$RES_DIR" -o "$OUT/resources.zip"
 "$AAPT2" link -o "$OUT/unsigned.apk" --manifest "$HERE/AndroidManifest.xml" \
     -I "$FRAMEWORK" --no-resource-deduping --no-resource-removal "$OUT/resources.zip"
 if [[ ! -f "$OUT/overlay.jks" ]]; then
@@ -26,6 +31,15 @@ fi
 java -jar "$SIGNER" sign --ks "$OUT/overlay.jks" --ks-pass pass:android \
     --key-pass pass:android --v4-signing-enabled false --out "$OUT/WaydroidSSD.apk" "$OUT/unsigned.apk"
 java -jar "$SIGNER" verify "$OUT/WaydroidSSD.apk"
+SYSTEMUI_APK=${SYSTEMUI_APK:-$(dirname "$(dirname "$FRAMEWORK")")/system_ext/priv-app/SystemUI/SystemUI.apk}
+if [[ -r "$SYSTEMUI_APK" && -d "$HERE/res-systemui" ]]; then
+    "$AAPT2" compile --dir "$HERE/res-systemui" -o "$OUT/resources-systemui.zip"
+    "$AAPT2" link -o "$OUT/unsigned-systemui.apk" --manifest "$HERE/AndroidManifest.systemui.xml" \
+        -I "$FRAMEWORK" -I "$SYSTEMUI_APK" --no-resource-deduping --no-resource-removal "$OUT/resources-systemui.zip"
+    java -jar "$SIGNER" sign --ks "$OUT/overlay.jks" --ks-pass pass:android \
+        --key-pass pass:android --v4-signing-enabled false --out "$OUT/WaydroidSSDSystemUI.apk" "$OUT/unsigned-systemui.apk"
+    java -jar "$SIGNER" verify "$OUT/WaydroidSSDSystemUI.apk"
+fi
 mkdir -p "$OUT/classes" "$OUT/dex"
 javac --release 8 -d "$OUT/classes" "$HERE"/src/dev/waydroid/ssd/*.java
 jar cf "$OUT/task-classes.jar" -C "$OUT/classes" .
@@ -33,4 +47,5 @@ java -cp "$TOOLS/lib/d8.jar" com.android.tools.r8.D8 --min-api 33 \
     --output "$OUT/dex" "$OUT/task-classes.jar"
 jar cf "$OUT/waydroid-ssd.jar" -C "$OUT/dex" classes.dex
 echo "$OUT/WaydroidSSD.apk"
+[[ -f "$OUT/WaydroidSSDSystemUI.apk" ]] && echo "$OUT/WaydroidSSDSystemUI.apk"
 echo "$OUT/waydroid-ssd.jar"

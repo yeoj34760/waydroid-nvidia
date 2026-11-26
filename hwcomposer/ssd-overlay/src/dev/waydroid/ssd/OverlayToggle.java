@@ -3,6 +3,7 @@ package dev.waydroid.ssd;
 /** Toggles the WaydroidSSD caption overlay at runtime as the composer's system UID. */
 public final class OverlayToggle {
     private static final String OVERLAY_PACKAGE = "dev.waydroid.nvidia.ssd";
+    private static final String SYSTEMUI_OVERLAY_PACKAGE = "dev.waydroid.nvidia.ssd.systemui";
 
     public static void main(String[] args) {
         try {
@@ -41,6 +42,20 @@ public final class OverlayToggle {
                 if (!ok) {
                     throw new IllegalStateException("setEnabled(" + OVERLAY_PACKAGE + ", " + enabled + ") returned false");
                 }
+            }
+            /* Best-effort toggle of the Android 14+/17 SystemUI caption overlay if installed. */
+            try {
+                Object suiInfo = api.getMethod("getOverlayInfo", String.class, int.class)
+                        .invoke(service, SYSTEMUI_OVERLAY_PACKAGE, 0);
+                if (suiInfo != null) {
+                    boolean suiCurrent = (Boolean) suiInfo.getClass().getMethod("isEnabled").invoke(suiInfo);
+                    if (suiCurrent != enabled) {
+                        api.getMethod("setEnabled", String.class, boolean.class, int.class)
+                                .invoke(service, SYSTEMUI_OVERLAY_PACKAGE, enabled, 0);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Optional on Android 13.
             }
             /* Android 14+/17 boots display 0 in fullscreen windowing mode, where
              * ActivityTaskManager.resizeTask() is ignored. Switch display 0 to

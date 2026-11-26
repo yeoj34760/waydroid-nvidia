@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="dev.waydroid.nvidia.ssd.systemui" android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="33" />
+    <application android:hasCode="false" android:label="Waydroid server-side decorations (SystemUI)" />
+    <overlay android:targetPackage="com.android.systemui" android:isStatic="false" android:priority="999"
+             android:requiredSystemPropertyName="persist.waydroid.window_decorations"
+             android:requiredSystemPropertyValue="true" />
+</manifest>
