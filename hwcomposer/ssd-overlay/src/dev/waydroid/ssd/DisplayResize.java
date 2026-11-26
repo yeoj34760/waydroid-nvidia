@@ -12,8 +12,16 @@ public final class DisplayResize {
             if ((width != 0 || height != 0) && (width < 200 || height < 200)) {
                 throw new IllegalArgumentException("Invalid display size");
             }
-            Object service = Class.forName("android.view.WindowManagerGlobal")
-                    .getMethod("getWindowManagerService").invoke(null);
+            Object binder = Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class)
+                    .invoke(null, "window");
+            if (binder == null) {
+                throw new IllegalStateException("window service not available");
+            }
+            Class<?> ibinder = Class.forName("android.os.IBinder");
+            Object service = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", ibinder)
+                    .invoke(null, binder);
             Class<?> api = Class.forName("android.view.IWindowManager");
             if (width == 0 && height == 0) {
                 api.getMethod("clearForcedDisplaySize", int.class).invoke(service, 0);
