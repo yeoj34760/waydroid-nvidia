@@ -195,7 +195,7 @@ struct gbuf {
                  "modifier 0x%016" PRIx64 " plane0 stride %u B offset %u, planes %u, %llu B dma-buf"
 #define GB_ARGS(b) (b)->desc.width, (b)->desc.height, (b)->desc.layers, (b)->desc.format, (b)->desc.usage, \
                    (b)->desc.stride, (b)->fcc, (b)->g->format, (b)->g->format_modifier, (b)->g->strides[0], \
-                   (b)->g->offsets[0], (b)->g->num_planes, (unsigned long long)(b)->size
+                   (b)->g->offsets[0], cros_gralloc_handle_num_planes((b)->g), (unsigned long long)(b)->size
 
 static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbuf *b) {
     memset(b, 0, sizeof *b);
@@ -217,11 +217,12 @@ static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbu
     b->size = (uint64_t)sz;
     b->blob = b->desc.format == AHARDWAREBUFFER_FORMAT_BLOB;
     if (b->blob) return VK_SUCCESS;
-    if (b->g->num_planes != 1) {
+    const uint32_t num_planes = cros_gralloc_handle_num_planes(b->g);
+    if (num_planes != 1) {
         VkFormat yf = yuv_fourcc_to_vk(b->g->format);
-        if (yf == VK_FORMAT_UNDEFINED || b->g->num_planes != 2) {
+        if (yf == VK_FORMAT_UNDEFINED || num_planes != 2) {
             NVHAL_ERR("%s: multi-planar buffer of DRM format %s with %u planes: only NV12 and P010 (2 planes) are "
-                      "implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc, b->g->num_planes,
+                      "implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc, num_planes,
                       GB_ARGS(b));
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
@@ -1320,17 +1321,19 @@ static void yuv_suggest(const struct gbuf *b, VkSamplerYcbcrModelConversion *mod
     *model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
     *range = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
     const struct cros_gralloc_handle *g = b->g;
-    int fd = g->num_planes < DRV_MAX_FDS ? g->fds[g->num_planes] : -1;
+    const uint32_t num_planes = cros_gralloc_handle_num_planes(g);
+    const uint64_t reserved_size = cros_gralloc_handle_reserved_region_size(g);
+    int fd = num_planes < DRV_MAX_FDS ? g->fds[num_planes] : -1;
     int32_t ds = 0;
-    if (fd >= 0 && g->reserved_region_size >= NVHAL_CROS_MD_DATASPACE_OFFSET + sizeof ds) {
-        void *m = mmap(NULL, (size_t)g->reserved_region_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (fd >= 0 && reserved_size >= NVHAL_CROS_MD_DATASPACE_OFFSET + sizeof ds) {
+        void *m = mmap(NULL, (size_t)reserved_size, PROT_READ, MAP_SHARED, fd, 0);
         if (m == MAP_FAILED) {
             NVHAL_WARN("%s: mmap of the gralloc metadata region (fd %d, %llu B) failed (%s); suggesting BT.709 "
-                       "narrow", who, fd, (unsigned long long)g->reserved_region_size, strerror(errno));
+                       "narrow", who, fd, (unsigned long long)reserved_size, strerror(errno));
             return;
         }
         memcpy(&ds, (const char *)m + NVHAL_CROS_MD_DATASPACE_OFFSET, sizeof ds);
-        munmap(m, (size_t)g->reserved_region_size);
+        munmap(m, (size_t)reserved_size);
     }
     const uint32_t u = (uint32_t)ds, standard = u & (63u << 16), rng = u & (7u << 27);
     switch (u) { /* legacy dataspaces carry no standard/range fields */

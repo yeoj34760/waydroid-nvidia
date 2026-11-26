@@ -51,11 +51,12 @@ int nvn_gralloc_decode(const ANativeWindowBuffer *b, struct nvn_dmabuf *out, cha
     }
     const struct cros_gralloc_handle *g = (const struct cros_gralloc_handle *)b->handle;
     char fcc[5];
-    if (g->num_planes != 1 || g->fds[0] < 0) {
+    const uint32_t num_planes = cros_gralloc_handle_num_planes(g);
+    if (num_planes != 1 || g->fds[0] < 0) {
         snprintf(why, whyn, "buffer %p (fourcc %s, %ux%u, droid_format %d) has %u planes%s: only single-plane "
                  "buffers are implemented (multi-planar/YUV window and image buffers are not)",
                  (const void *)b, nvn_fourcc_str(g->format, fcc), g->width, g->height, g->droid_format,
-                 g->num_planes, g->fds[0] < 0 ? " and no fd" : "");
+                 num_planes, g->fds[0] < 0 ? " and no fd" : "");
         return -1;
     }
     if (g->format_modifier == DRM_FORMAT_MOD_INVALID) {

@@ -16,6 +16,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <cutils/native_handle.h>
 
 #define DRV_MAX_PLANES 4
@@ -64,11 +65,37 @@ static inline const char *cros_gralloc_handle_mismatch(const native_handle_t *h)
 	if (h == NULL)
 		return "the buffer handle is NULL";
 	if (h->version != (int)sizeof(native_handle_t) || h->numFds < 1 || h->numFds > DRV_MAX_FDS ||
-	    h->numInts < 0 || (size_t)h->numFds + (size_t)h->numInts != CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL)
+	    h->numInts < 0 || (size_t)h->numFds + (size_t)h->numInts < CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL)
 		return "not a minigbm cros_gralloc_handle (native_handle version/numFds/numInts differ)";
 	if (((const struct cros_gralloc_handle *)h)->magic != CROS_GRALLOC_MAGIC)
 		return "magic is not minigbm's 0xABCDDCBA";
 	return NULL;
+}
+
+/* Newer minigbm (Android 14+) widened `usage` from int32_t to uint64_t, shifting
+ * `num_planes`, `reserved_region_size`, and `total_size` forward by 4 bytes
+ * (numFds + numInts == 36 instead of 35). */
+static inline size_t cros_gralloc_handle_tail_shift(const struct cros_gralloc_handle *g)
+{
+	return ((size_t)g->base.numFds + (size_t)g->base.numInts) >= CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL + 1 ? 4u : 0u;
+}
+
+static inline uint32_t cros_gralloc_handle_num_planes(const struct cros_gralloc_handle *g)
+{
+	uint32_t v;
+	memcpy(&v, (const char *)g + offsetof(struct cros_gralloc_handle, num_planes) + cros_gralloc_handle_tail_shift(g),
+	       sizeof(v));
+	return v;
+}
+
+static inline uint64_t cros_gralloc_handle_reserved_region_size(const struct cros_gralloc_handle *g)
+{
+	uint64_t v;
+	memcpy(&v,
+	       (const char *)g + offsetof(struct cros_gralloc_handle, reserved_region_size) +
+	           cros_gralloc_handle_tail_shift(g),
+	       sizeof(v));
+	return v;
 }
 
 #endif

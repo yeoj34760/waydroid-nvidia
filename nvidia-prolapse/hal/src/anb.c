@@ -198,9 +198,9 @@ VkResult nvhal_cros_handle(const native_handle_t *h, const char *who, const stru
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     if (h->version != (int)sizeof(native_handle_t) || h->numFds < 1 || h->numFds > DRV_MAX_FDS ||
-        h->numInts < 0 || (size_t)h->numFds + (size_t)h->numInts != CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL) {
+        h->numInts < 0 || (size_t)h->numFds + (size_t)h->numInts < CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL) {
         NVHAL_ERR("%s: handle %p is not a minigbm cros_gralloc_handle (version %d, numFds %d, "
-                  "numInts %d; expected version %zu, 1..%d fds, fds+ints == %zu). Remedy: the guest must run "
+                  "numInts %d; expected version %zu, 1..%d fds, fds+ints >= %zu). Remedy: the guest must run "
                   "minigbm gralloc (ro.hardware.gralloc=minigbm_gbm_mesa) -> VK_ERROR_INVALID_EXTERNAL_HANDLE",
                   who, (const void *)h, h->version, h->numFds, h->numInts, sizeof(native_handle_t), DRV_MAX_FDS,
                   (size_t)CROS_GRALLOC_HANDLE_NUM_INTS_TOTAL);
@@ -229,9 +229,9 @@ VkResult nvhal_anb_import(struct nvhal_device *d, const VkImageCreateInfo *ci, c
     const uint32_t stride = g->strides[0], offset = g->offsets[0];
 #define FACTS "fourcc %s (0x%08x), modifier 0x%016" PRIx64 ", plane0 stride %u B offset %u, %ux%u, " \
               "planes %u, droid_format %d, usage 0x%x, VkFormat %d, extent %ux%u"
-#define FACTS_ARGS fcc, g->format, modifier, stride, offset, g->width, g->height, g->num_planes, \
+#define FACTS_ARGS fcc, g->format, modifier, stride, offset, g->width, g->height, cros_gralloc_handle_num_planes(g), \
                    g->droid_format, (unsigned)g->usage, ci->format, ci->extent.width, ci->extent.height
-    if (g->num_planes != 1 || g->fds[0] < 0) {
+    if (cros_gralloc_handle_num_planes(g) != 1 || g->fds[0] < 0) {
         NVHAL_ERR("%s: only single-plane buffers are implemented (%s); " FACTS
                   " -> VK_ERROR_FORMAT_NOT_SUPPORTED", who, g->fds[0] < 0 ? "fds[0] < 0" : "multi-planar", FACTS_ARGS);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;

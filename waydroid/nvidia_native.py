@@ -1536,13 +1536,16 @@ def _source_rm_nodes(root, manifest=None):
     return nodes
 
 
-def lxc_nodes(root, dev=None, existing=(), native_gl=False):
+def lxc_nodes(root, dev=None, existing=(), native_gl=False, vendor_api=0):
     """lxc.mount.entry lines for NVIDIA native mode. Raises OSError naming the missing piece.
 
     dev/LD_SO_CACHE/ANGLE_GUEST_ROOT default to the module constants, read at call time (tests point them
     at a fake tree). `existing`: the entries generated so far; when one already binds the NVIDIA render
     node (waydroid.cfg drm_device names it, so upstream gpu.py emitted it), it is not bound a second time.
     native_gl (glibc-shim): NVIDIA's GLES is selected, so the driver must have what the EGL front needs.
+    vendor_api: ro.vendor.build.version.sdk of vendor.img (0 = unknown/legacy Android 13). On Android 14+
+    (vendor_api >= 34), keep the image's own libminigbm_gralloc_gbm_mesa.so whose C++ ABI matches its
+    mapper@4.0/allocator@4.0 and bind only libgbm_mesa_wrapper.so (stable C gbm_ops ABI).
     """
     dev = dev or DEV_DIR
     if os.path.exists(os.path.join(root, SOURCE_RM_MANIFEST)):
@@ -1573,10 +1576,11 @@ def lxc_nodes(root, dev=None, existing=(), native_gl=False):
             nodes.append("lxc.mount.entry = {} {}/{} none rbind,create=file 0 0".format(src, guestdir, name))
     nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(wrapper, GBM_WRAPPER_GUEST))
     nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(wrapper32, GBM_WRAPPER_GUEST32))
-    nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(os.path.join(libdir, MINIGBM_CORE),
-                                                                MINIGBM_CORE_GUEST))
-    nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(os.path.join(libdir32, MINIGBM_CORE),
-                                                                MINIGBM_CORE_GUEST32))
+    if vendor_api < 34:
+        nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(os.path.join(libdir, MINIGBM_CORE),
+                                                                    MINIGBM_CORE_GUEST))
+        nodes.append("lxc.mount.entry = {} {} none bind 0 0".format(os.path.join(libdir32, MINIGBM_CORE),
+                                                                    MINIGBM_CORE_GUEST32))
     # The directory first: a file bind made before it would be hidden by it.
     for sub, egldir in egl:
         guest = "vendor/{}/egl".format(sub)
@@ -1935,12 +1939,22 @@ def refuse_prolapse_image(dm, waydroid):
                           MODE_KEY, INSTALL_KEY))
 
 
+def vendor_sdk(waydroid):
+    """Return vendor.img's ro.vendor.build.version.sdk as int, or 0 if unavailable."""
+    try:
+        props = image_build_props(vendor_img_path(waydroid))
+        return int(props.get("ro.vendor.build.version.sdk", "0"))
+    except Exception:
+        return 0
+
+
 def mode_nodes(dm, waydroid, existing=()):
     """Every lxc.mount.entry the configured mode adds (lxc.py generate_nodes_lxc_config, check_cfg)."""
     if dm.vendor_image:
         return vendor_image_nodes(dm, waydroid, existing=existing)
     refuse_prolapse_image(dm, waydroid)
-    return lxc_nodes(dm.root, existing=existing, native_gl=dm.native_gl) if dm.native else []
+    return lxc_nodes(dm.root, existing=existing, native_gl=dm.native_gl,
+                     vendor_api=vendor_sdk(waydroid)) if dm.native else []
 
 
 # `waydroid init` installs official images only (downloaded or preinstalled); the nvidia-prolapse vendor image comes
