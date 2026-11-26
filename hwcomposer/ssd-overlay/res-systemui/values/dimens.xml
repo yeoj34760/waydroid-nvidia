@@ -6,4 +6,8 @@
     <dimen name="desktop_windowing_freeform_rounded_corner_radius">0dp</dimen>
     <dimen name="freeform_decor_shadow_focused_thickness">0dp</dimen>
     <dimen name="freeform_decor_shadow_unfocused_thickness">0dp</dimen>
+    <dimen name="desktop_mode_corner_resize_large">0dp</dimen>
+    <dimen name="freeform_resize_corner">0dp</dimen>
+    <dimen name="freeform_edge_handle_inset">0dp</dimen>
+    <dimen name="freeform_edge_handle_outset">0dp</dimen>
 </resources>
