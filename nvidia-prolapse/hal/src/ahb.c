@@ -1635,7 +1635,9 @@ VkResult VKAPI_CALL nvhal_GetAndroidHardwareBufferPropertiesANDROID(VkDevice dev
         }
     }
     p->allocationSize = b.size;
-    p->memoryTypeBits = fdp.memoryTypeBits;
+    p->memoryTypeBits = (b.yuv && (b.swap_uv || b.planes == 3))
+        ? ((1u << d->mem_props.memoryTypeCount) - 1u)
+        : fdp.memoryTypeBits;
     NVHAL_TRACE("%s: allocationSize %llu, memoryTypeBits 0x%x, VkFormat %d, externalFormat %" PRIu64 ", features2 "
                 "0x%" PRIx64 "; " GB_FACTS, who, (unsigned long long)b.size, fdp.memoryTypeBits, fmt, ext,
                 (uint64_t)feat, GB_ARGS(&b));
