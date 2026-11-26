@@ -35,13 +35,30 @@ public final class OverlayToggle {
                 throw new IllegalStateException("Overlay not installed: " + OVERLAY_PACKAGE);
             }
             boolean current = (Boolean) info.getClass().getMethod("isEnabled").invoke(info);
-            if (current == enabled) {
-                return;
+            if (current != enabled) {
+                boolean ok = (Boolean) api.getMethod("setEnabled", String.class, boolean.class, int.class)
+                        .invoke(service, OVERLAY_PACKAGE, enabled, 0);
+                if (!ok) {
+                    throw new IllegalStateException("setEnabled(" + OVERLAY_PACKAGE + ", " + enabled + ") returned false");
+                }
             }
-            boolean ok = (Boolean) api.getMethod("setEnabled", String.class, boolean.class, int.class)
-                    .invoke(service, OVERLAY_PACKAGE, enabled, 0);
-            if (!ok) {
-                throw new IllegalStateException("setEnabled(" + OVERLAY_PACKAGE + ", " + enabled + ") returned false");
+            /* Android 14+/17 boots display 0 in fullscreen windowing mode, where
+             * ActivityTaskManager.resizeTask() is ignored. Switch display 0 to
+             * freeform (5) in multi-window mode and back to fullscreen (1) in full-UI. */
+            try {
+                Object wmBinder = Class.forName("android.os.ServiceManager")
+                        .getMethod("getService", String.class)
+                        .invoke(null, "window");
+                if (wmBinder != null) {
+                    Object wm = Class.forName("android.view.IWindowManager$Stub")
+                            .getMethod("asInterface", ibinder)
+                            .invoke(null, wmBinder);
+                    Class<?> iwm = Class.forName("android.view.IWindowManager");
+                    iwm.getMethod("setDisplayWindowingMode", int.class, int.class)
+                            .invoke(wm, 0, enabled ? 5 : 1);
+                }
+            } catch (Throwable ignored) {
+                // Best-effort: older Android versions may not expose setDisplayWindowingMode.
             }
         } catch (Exception error) {
             error.printStackTrace();

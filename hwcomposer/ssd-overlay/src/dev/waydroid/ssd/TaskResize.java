@@ -15,6 +15,26 @@ public final class TaskResize {
             if (task <= 0 || left < 0 || top < 0 || right <= left || bottom <= top) {
                 throw new IllegalArgumentException("Invalid task or bounds");
             }
+            // Ensure display 0 is in freeform windowing mode (5) on Android 14+/17 so resizeTask takes effect.
+            try {
+                Object wmBinder = Class.forName("android.os.ServiceManager")
+                        .getMethod("getService", String.class)
+                        .invoke(null, "window");
+                if (wmBinder != null) {
+                    Class<?> ibinder = Class.forName("android.os.IBinder");
+                    Object wm = Class.forName("android.view.IWindowManager$Stub")
+                            .getMethod("asInterface", ibinder)
+                            .invoke(null, wmBinder);
+                    Class<?> iwm = Class.forName("android.view.IWindowManager");
+                    int curMode = (Integer) iwm.getMethod("getDisplayWindowingMode", int.class)
+                            .invoke(wm, 0);
+                    if (curMode != 5) {
+                        iwm.getMethod("setDisplayWindowingMode", int.class, int.class)
+                                .invoke(wm, 0, 5);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             // These are Android 13 framework APIs, absent from the public SDK.
             Class<?> rect = Class.forName("android.graphics.Rect");
             Object bounds = rect.getConstructor(int.class, int.class, int.class, int.class)
