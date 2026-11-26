@@ -22,8 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <linux/dma-buf.h>
 #include <drm/drm_fourcc.h>
 #include <cros_gralloc_handle.h>
 
@@ -136,21 +138,34 @@ static VkFormat fourcc_to_vk(uint32_t fourcc) {
  * import-only external formats: vkGetAndroidHardwareBufferPropertiesANDROID reports format UNDEFINED and the
  * VkFormat below as externalFormat (Mesa vk_android.c get_ahb_buffer_format_properties2: NV12 ->
  * G8_B8R8_2PLANE_420_UNORM), and the image is realised with two explicit LINEAR plane layouts. */
-static const struct { uint32_t fourcc; VkFormat vk; } yuv_formats[] = {
-    {DRM_FORMAT_NV12, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM},
-    {DRM_FORMAT_P010, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16},
+#ifndef DRM_FORMAT_YVU420_ANDROID
+#define DRM_FORMAT_YVU420_ANDROID fourcc_code('9', '9', '9', '7')
+#endif
+struct yuv_fmt { uint32_t fourcc; VkFormat vk; uint32_t planes; bool swap_uv; };
+static const struct yuv_fmt yuv_formats[] = {
+    {DRM_FORMAT_NV12, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 2, false},
+    {DRM_FORMAT_P010, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 2, false},
+    {DRM_FORMAT_YVU420_ANDROID, VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3, true},
+    {DRM_FORMAT_YVU420, VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3, true},
+    {DRM_FORMAT_YUV420, VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3, false},
 };
 
-static VkFormat yuv_fourcc_to_vk(uint32_t fourcc) {
+static const struct yuv_fmt *yuv_fourcc_info(uint32_t fourcc) {
     for (size_t i = 0; i < N_OF(yuv_formats); i++)
-        if (yuv_formats[i].fourcc == fourcc) return yuv_formats[i].vk;
-    return VK_FORMAT_UNDEFINED;
+        if (yuv_formats[i].fourcc == fourcc) return &yuv_formats[i];
+    return NULL;
 }
 
 static bool yuv_vk(VkFormat f) {
     for (size_t i = 0; i < N_OF(yuv_formats); i++)
         if (yuv_formats[i].vk == f) return true;
     return false;
+}
+
+static uint32_t yuv_vk_planes(VkFormat f) {
+    for (size_t i = 0; i < N_OF(yuv_formats); i++)
+        if (yuv_formats[i].vk == f) return yuv_formats[i].planes;
+    return 1;
 }
 
 /* AHB format to allocate for an image of this VkFormat (0: the gralloc cannot allocate it) */
@@ -186,9 +201,10 @@ struct gbuf {
     uint64_t size;   /* dma-buf size (lseek) */
     VkFormat format; /* VK_FORMAT_UNDEFINED for BLOB */
     bool blob;
-    bool yuv;        /* NV12/P010: two planes in one dma-buf, LINEAR */
-    uint32_t planes; /* memory planes of the layout (1, or 2 for yuv) */
-    uint32_t strides[2], offsets[2];
+    bool yuv;        /* NV12/P010/YV12/YUV420: 2 or 3 planes in one dma-buf, LINEAR */
+    bool swap_uv;    /* YVU420 / YV12: handle planes 1 and 2 are V, U (G8_B8_R8 wants U, V) */
+    uint32_t planes; /* memory planes of the layout (1, 2, or 3) */
+    uint32_t strides[3], offsets[3];
     char fcc[5];
 };
 #define GB_FACTS "AHB %ux%u layers %u format 0x%x usage 0x%" PRIx64 " stride %u px; handle fourcc %s (0x%08x) " \
@@ -219,11 +235,11 @@ static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbu
     if (b->blob) return VK_SUCCESS;
     const uint32_t num_planes = cros_gralloc_handle_num_planes(b->g);
     if (num_planes != 1) {
-        VkFormat yf = yuv_fourcc_to_vk(b->g->format);
-        if (yf == VK_FORMAT_UNDEFINED || num_planes != 2) {
-            NVHAL_ERR("%s: multi-planar buffer of DRM format %s with %u planes: only NV12 and P010 (2 planes) are "
-                      "implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc, num_planes,
-                      GB_ARGS(b));
+        const struct yuv_fmt *yi = yuv_fourcc_info(b->g->format);
+        if (!yi || num_planes != yi->planes) {
+            NVHAL_ERR("%s: multi-planar buffer of DRM format %s with %u planes: only NV12/P010 (2 planes) and "
+                      "YV12/YUV420 (3 planes) are implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE",
+                      who, b->fcc, num_planes, GB_ARGS(b));
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         if (b->g->format_modifier != DRM_FORMAT_MOD_LINEAR) {
@@ -232,16 +248,22 @@ static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbu
                       " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc, b->g->format_modifier, GB_ARGS(b));
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
-        struct stat s0, s1;
-        if (b->g->fds[1] < 0 || fstat(b->fd, &s0) != 0 || fstat(b->g->fds[1], &s1) != 0 || s0.st_dev != s1.st_dev ||
-            s0.st_ino != s1.st_ino) {
-            NVHAL_ERR("%s: %s plane 1 fd %d is not the plane 0 dma-buf (fd %d): planes in separate buffers "
-                      "(disjoint) are not implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc,
-                      b->g->fds[1], b->fd, GB_ARGS(b));
+        struct stat s0, sp;
+        if (fstat(b->fd, &s0) != 0) {
+            NVHAL_ERR("%s: %s plane 0 fstat failed; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc,
+                      GB_ARGS(b));
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
-        const uint64_t rows[2] = {b->desc.height, (b->desc.height + 1u) / 2u};
-        for (uint32_t p = 0; p < 2; p++) {
+        for (uint32_t p = 1; p < num_planes; p++) {
+            if (b->g->fds[p] < 0 || fstat(b->g->fds[p], &sp) != 0 || s0.st_dev != sp.st_dev || s0.st_ino != sp.st_ino) {
+                NVHAL_ERR("%s: %s plane %u fd %d is not the plane 0 dma-buf (fd %d): planes in separate buffers "
+                          "(disjoint) are not implemented; " GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who,
+                          b->fcc, p, b->g->fds[p], b->fd, GB_ARGS(b));
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+        }
+        const uint64_t rows[3] = {b->desc.height, (b->desc.height + 1u) / 2u, (b->desc.height + 1u) / 2u};
+        for (uint32_t p = 0; p < num_planes; p++) {
             if (!b->g->strides[p] || (uint64_t)b->g->offsets[p] + (uint64_t)b->g->strides[p] * rows[p] > b->size) {
                 NVHAL_ERR("%s: %s plane %u (offset %u, stride %u B, %llu rows) does not fit the %llu B dma-buf; "
                           GB_FACTS " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->fcc, p, b->g->offsets[p],
@@ -252,8 +274,9 @@ static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbu
             b->offsets[p] = b->g->offsets[p];
         }
         b->yuv = true;
-        b->planes = 2;
-        b->format = yf;
+        b->swap_uv = yi->swap_uv;
+        b->planes = num_planes;
+        b->format = yi->vk;
         return VK_SUCCESS;
     }
     if (b->g->format_modifier == DRM_FORMAT_MOD_INVALID) {
@@ -284,6 +307,19 @@ static VkResult gbuf_get(const AHardwareBuffer *buf, const char *who, struct gbu
 #define IMG_MAGIC 0x4e564148u /* "HAVN" */
 
 struct pdata { uint64_t slot, data; };
+/* Host-visible LINEAR staging shadow for multi-planar YUV dma-bufs whose plane offsets do not
+ * meet NVIDIA's 64 KiB per-plane alignment (e.g. stock Android 17 minigbm 3-plane YV12). */
+struct yuv_shadow {
+    int dmabuf_fd;
+    const uint8_t *src_map;
+    size_t src_size;
+    uint8_t *dst_map;
+    uint32_t planes;
+    uint32_t rows[3];
+    uint32_t copy_bytes[3];
+    uint32_t src_offsets[3], src_strides[3];
+    uint64_t dst_offsets[3], dst_strides[3];
+};
 struct nvhal_image {
     uint32_t magic;
     enum nvhal_wrapper_kind kind;
@@ -308,6 +344,7 @@ struct nvhal_image {
     bool name_marker;
     struct pdata *pd;
     uint32_t pd_n;
+    struct yuv_shadow *shadow;
 };
 
 static struct nvhal_hash wrappers = NVHAL_HASH_INIT;
@@ -351,7 +388,45 @@ VkFormat nvhal_image_real_format(VkImage image) {
 
 bool nvhal_image_wrapper_handle(uint64_t handle) { return wrapper(NVHAL_U64_ND(VkImage, handle)) != NULL; }
 
+static void yuv_shadow_sync_locked(struct yuv_shadow *sh) {
+    if (!sh || !sh->src_map || !sh->dst_map) return;
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+    (void)ioctl(sh->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+    for (uint32_t p = 0; p < sh->planes; p++) {
+        const uint8_t *src = sh->src_map + sh->src_offsets[p];
+        uint8_t *dst = sh->dst_map + sh->dst_offsets[p];
+        if (sh->src_strides[p] == sh->dst_strides[p]) {
+            memcpy(dst, src, (size_t)sh->src_strides[p] * sh->rows[p]);
+        } else {
+            for (uint32_t y = 0; y < sh->rows[p]; y++)
+                memcpy(dst + (size_t)y * sh->dst_strides[p], src + (size_t)y * sh->src_strides[p], sh->copy_bytes[p]);
+        }
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    (void)ioctl(sh->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+bool nvhal_ahb_sync_shadow(VkImage image) {
+    struct nvhal_image *w = wrapper(image);
+    if (!w) return false;
+    pthread_mutex_lock(&w->lock);
+    bool is_shadow = w->shadow != NULL;
+    if (is_shadow) yuv_shadow_sync_locked(w->shadow);
+    pthread_mutex_unlock(&w->lock);
+    return is_shadow;
+}
+
+static void yuv_shadow_free(struct nvhal_image *w) {
+    struct yuv_shadow *sh = w->shadow;
+    if (!sh) return;
+    if (sh->src_map && sh->src_map != MAP_FAILED) munmap((void *)sh->src_map, sh->src_size);
+    if (sh->dmabuf_fd >= 0) close(sh->dmabuf_fd);
+    free(sh);
+    w->shadow = NULL;
+}
+
 static void wrapper_free(struct nvhal_image *w) {
+    yuv_shadow_free(w);
     pthread_mutex_destroy(&w->lock);
     free(w->qfi);
     free(w->view_formats);
@@ -485,7 +560,7 @@ struct icd_ci {
     VkImageDrmFormatModifierExplicitCreateInfoEXT ex;
     VkImageDrmFormatModifierListCreateInfoEXT ml;
     VkExternalMemoryImageCreateInfo em;
-    VkSubresourceLayout plane[2];
+    VkSubresourceLayout plane[3];
 };
 
 static void build_icd_ci(const struct nvhal_image *w, struct icd_ci *c, uint64_t modifier, uint32_t nplanes,
@@ -510,7 +585,7 @@ static void build_icd_ci(const struct nvhal_image *w, struct icd_ci *c, uint64_t
             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, chain, list_n, list};
         chain = &c->ml;
     } else {
-        for (uint32_t p = 0; p < nplanes && p < 2; p++)
+        for (uint32_t p = 0; p < nplanes && p < 3; p++)
             c->plane[p] = (VkSubresourceLayout){.offset = offsets[p], .rowPitch = strides[p]};
         c->ex = (VkImageDrmFormatModifierExplicitCreateInfoEXT){
             VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, chain, modifier, nplanes, c->plane};
@@ -557,9 +632,9 @@ static uint32_t gralloc_modifiers(struct nvhal_instance *inst, VkPhysicalDevice 
                                          VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                                          (linear ? 0 : VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT);
     uint32_t n = 0;
-    /* the gralloc lays NV12/P010 out LINEAR, two planes in one buffer */
-    const uint32_t planes = yuv_vk(f) ? 2 : 1;
-    if (planes == 2) linear = true;
+    /* the gralloc lays YUV out LINEAR, 2 or 3 planes in one buffer */
+    const uint32_t planes = yuv_vk_planes(f);
+    if (planes > 1) linear = true;
     for (uint32_t i = 0; i < ml.drmFormatModifierCount && n < cap; i++) {
         bool lin = mp[i].drmFormatModifier == DRM_FORMAT_MOD_LINEAR;
         if (mp[i].drmFormatModifier == DRM_FORMAT_MOD_INVALID || lin != linear ||
@@ -648,7 +723,7 @@ static VkResult yuv_layout_bindable(struct nvhal_device *d, struct nvhal_image *
                   " -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who, b->format, (uint64_t)mf, b->fcc, GB_ARGS(b));
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
-    const uint32_t zero[2] = {0, 0};
+    const uint32_t zero[3] = {0, 0, 0};
     struct icd_ci c;
     build_icd_ci(w, &c, DRM_FORMAT_MOD_LINEAR, b->planes, b->strides, zero, NULL, 0);
     c.ci.flags |= VK_IMAGE_CREATE_DISJOINT_BIT;
@@ -661,10 +736,11 @@ static VkResult yuv_layout_bindable(struct nvhal_device *d, struct nvhal_image *
                   GB_ARGS(b));
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
-    VkMemoryRequirements req[2];
+    static const VkImageAspectFlagBits aspect[3] = {
+        VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_ASPECT_PLANE_2_BIT};
+    VkMemoryRequirements req[3];
     for (uint32_t p = 0; p < b->planes; p++) {
-        VkImagePlaneMemoryRequirementsInfo pi = {VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO, NULL,
-                                                 p ? VK_IMAGE_ASPECT_PLANE_1_BIT : VK_IMAGE_ASPECT_PLANE_0_BIT};
+        VkImagePlaneMemoryRequirementsInfo pi = {VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO, NULL, aspect[p]};
         VkImageMemoryRequirementsInfo2 mi = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, &pi, img};
         VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
         d->anb_GetImageMemoryRequirements2(d->handle, &mi, &mr);
@@ -685,6 +761,122 @@ static VkResult yuv_layout_bindable(struct nvhal_device *d, struct nvhal_image *
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
     }
+    return VK_SUCCESS;
+}
+
+/* Fallback for multi-planar LINEAR YUV AHBs whose plane offsets are not 64 KiB aligned
+ * (e.g. stock Android 17 minigbm 3-plane YV12) or require U/V plane swap: back the ICD image
+ * with a HOST_VISIBLE|HOST_COHERENT LINEAR VkDeviceMemory and sync from the mmap'd dma-buf. */
+static VkResult realise_yuv_shadow(struct nvhal_image *w, const struct gbuf *b, const VkAllocationCallbacks *alloc,
+                                   const char *who, VkImage *out_img, VkDeviceMemory *out_mem) {
+    struct nvhal_device *d = w->dev;
+    if (!d->cs.MapMemory || !d->xl.GetImageSubresourceLayout) {
+        NVHAL_ERR("%s: yuv shadow needs MapMemory and GetImageSubresourceLayout", who);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkImageCreateInfo ici = w->ci;
+    ici.pNext = NULL;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ici.usage &= ~VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    if (!ici.usage) ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    VkImage img = VK_NULL_HANDLE;
+    VkResult r = d->CreateImage(d->handle, &ici, alloc, &img);
+    if (r != VK_SUCCESS) {
+        NVHAL_ERR("%s: yuv shadow vkCreateImage(LINEAR, VkFormat %d, %ux%u) -> %s", who, ici.format,
+                  ici.extent.width, ici.extent.height, NVHAL_VKR(r));
+        return r;
+    }
+    VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+    VkImageMemoryRequirementsInfo2 mri = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, img};
+    d->anb_GetImageMemoryRequirements2(d->handle, &mri, &mr);
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t mem_type = UINT32_MAX;
+    for (uint32_t i = 0; i < d->mem_props.memoryTypeCount; i++) {
+        if ((mr.memoryRequirements.memoryTypeBits & (1u << i)) &&
+            (d->mem_props.memoryTypes[i].propertyFlags & want) == want) {
+            mem_type = i;
+            break;
+        }
+    }
+    if (mem_type == UINT32_MAX) {
+        d->DestroyImage(d->handle, img, alloc);
+        NVHAL_ERR("%s: yuv shadow: no HOST_VISIBLE|HOST_COHERENT memory type in 0x%x", who,
+                  mr.memoryRequirements.memoryTypeBits);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, img, VK_NULL_HANDLE};
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded, mr.memoryRequirements.size, mem_type};
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    r = d->AllocateMemory(d->handle, &mai, alloc, &mem);
+    if (r != VK_SUCCESS) {
+        d->DestroyImage(d->handle, img, alloc);
+        NVHAL_ERR("%s: yuv shadow vkAllocateMemory(%llu B, type %u) -> %s", who,
+                  (unsigned long long)mr.memoryRequirements.size, mem_type, NVHAL_VKR(r));
+        return r;
+    }
+    void *dst_map = NULL;
+    r = d->cs.MapMemory(d->handle, mem, 0, VK_WHOLE_SIZE, 0, &dst_map);
+    if (r != VK_SUCCESS || !dst_map) {
+        d->FreeMemory(d->handle, mem, alloc);
+        d->DestroyImage(d->handle, img, alloc);
+        NVHAL_ERR("%s: yuv shadow vkMapMemory -> %s", who, NVHAL_VKR(r));
+        return r != VK_SUCCESS ? r : VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    int dup_fd = fcntl(b->fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) {
+        if (d->cs.UnmapMemory) d->cs.UnmapMemory(d->handle, mem);
+        d->FreeMemory(d->handle, mem, alloc);
+        d->DestroyImage(d->handle, img, alloc);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    void *src_map = mmap(NULL, (size_t)b->size, PROT_READ, MAP_SHARED, dup_fd, 0);
+    if (src_map == MAP_FAILED) {
+        close(dup_fd);
+        if (d->cs.UnmapMemory) d->cs.UnmapMemory(d->handle, mem);
+        d->FreeMemory(d->handle, mem, alloc);
+        d->DestroyImage(d->handle, img, alloc);
+        NVHAL_ERR("%s: yuv shadow mmap(fd %d, %llu B) failed: %s", who, b->fd, (unsigned long long)b->size,
+                  strerror(errno));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    struct yuv_shadow *sh = calloc(1, sizeof *sh);
+    if (!sh) {
+        munmap(src_map, (size_t)b->size);
+        close(dup_fd);
+        if (d->cs.UnmapMemory) d->cs.UnmapMemory(d->handle, mem);
+        d->FreeMemory(d->handle, mem, alloc);
+        d->DestroyImage(d->handle, img, alloc);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    sh->dmabuf_fd = dup_fd;
+    sh->src_map = (const uint8_t *)src_map;
+    sh->src_size = (size_t)b->size;
+    sh->dst_map = (uint8_t *)dst_map;
+    sh->planes = b->planes;
+    static const VkImageAspectFlagBits aspect[3] = {
+        VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_ASPECT_PLANE_2_BIT};
+    const uint32_t rows[3] = {b->desc.height, (b->desc.height + 1u) / 2u, (b->desc.height + 1u) / 2u};
+    for (uint32_t p = 0; p < b->planes; p++) {
+        uint32_t sp = p;
+        if (b->swap_uv && b->planes == 3) sp = (p == 1) ? 2 : (p == 2) ? 1 : 0;
+        VkImageSubresource sub = {.aspectMask = aspect[p], .mipLevel = 0, .arrayLayer = 0};
+        VkSubresourceLayout lay = {0};
+        d->xl.GetImageSubresourceLayout(d->handle, img, &sub, &lay);
+        sh->rows[p] = rows[p];
+        sh->src_offsets[p] = b->offsets[sp];
+        sh->src_strides[p] = b->strides[sp];
+        sh->dst_offsets[p] = lay.offset;
+        sh->dst_strides[p] = lay.rowPitch;
+        sh->copy_bytes[p] = b->strides[sp] < (uint32_t)lay.rowPitch ? b->strides[sp] : (uint32_t)lay.rowPitch;
+    }
+    w->shadow = sh;
+    w->modifier = DRM_FORMAT_MOD_LINEAR;
+    yuv_shadow_sync_locked(sh);
+    NVHAL_TRACE("%s: yuv shadow image %p -> ICD %p (%s, %ux%u, %u planes)", who, (void *)w, NVHAL_LOGH(img), b->fcc,
+                b->desc.width, b->desc.height, b->planes);
+    *out_img = img;
+    *out_mem = mem;
     return VK_SUCCESS;
 }
 
@@ -1105,29 +1297,44 @@ VkResult VKAPI_CALL nvhal_AllocateMemory(VkDevice device, const VkMemoryAllocate
             r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
             goto fail_buf;
         }
-        r = realise(w, &b, alloc, who, &real);
-        if (r != VK_SUCCESS) {
-            pthread_mutex_unlock(&w->lock);
-            goto fail_buf;
-        }
-        VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
-        VkImageMemoryRequirementsInfo2 mri = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, real};
-        d->anb_GetImageMemoryRequirements2(d->handle, &mri, &mr);
-        uint32_t bits = fdp.memoryTypeBits & mr.memoryRequirements.memoryTypeBits;
-        if (b.size < mr.memoryRequirements.size || !(bits & (1u << ai->memoryTypeIndex))) {
-            NVHAL_ERR("%s: the image needs %llu B in memory types 0x%x, the dma-buf has %llu B in types 0x%x, the app "
-                      "asked for type %u -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who,
-                      (unsigned long long)mr.memoryRequirements.size, mr.memoryRequirements.memoryTypeBits,
-                      (unsigned long long)b.size, fdp.memoryTypeBits, ai->memoryTypeIndex);
-            r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (b.yuv && (b.swap_uv || b.planes == 3)) {
+            r = realise_yuv_shadow(w, &b, alloc, who, &real, &mem);
+            if (r != VK_SUCCESS) {
+                pthread_mutex_unlock(&w->lock);
+                goto fail_buf;
+            }
         } else {
-            r = import_dmabuf(d, &b, real, VK_NULL_HANDLE, ai->memoryTypeIndex, mr.memoryRequirements.size, extra,
-                              alloc, who, &mem);
-        }
-        if (r != VK_SUCCESS) {
-            d->DestroyImage(d->handle, real, alloc);
-            pthread_mutex_unlock(&w->lock);
-            goto fail_buf;
+            r = realise(w, &b, alloc, who, &real);
+            if (r != VK_SUCCESS && b.yuv) {
+                r = realise_yuv_shadow(w, &b, alloc, who, &real, &mem);
+                if (r != VK_SUCCESS) {
+                    pthread_mutex_unlock(&w->lock);
+                    goto fail_buf;
+                }
+            } else if (r != VK_SUCCESS) {
+                pthread_mutex_unlock(&w->lock);
+                goto fail_buf;
+            } else {
+                VkMemoryRequirements2 mr = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
+                VkImageMemoryRequirementsInfo2 mri = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, real};
+                d->anb_GetImageMemoryRequirements2(d->handle, &mri, &mr);
+                uint32_t bits = fdp.memoryTypeBits & mr.memoryRequirements.memoryTypeBits;
+                if (b.size < mr.memoryRequirements.size || !(bits & (1u << ai->memoryTypeIndex))) {
+                    NVHAL_ERR("%s: the image needs %llu B in memory types 0x%x, the dma-buf has %llu B in types 0x%x, the app "
+                              "asked for type %u -> VK_ERROR_INVALID_EXTERNAL_HANDLE", who,
+                              (unsigned long long)mr.memoryRequirements.size, mr.memoryRequirements.memoryTypeBits,
+                              (unsigned long long)b.size, fdp.memoryTypeBits, ai->memoryTypeIndex);
+                    r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                } else {
+                    r = import_dmabuf(d, &b, real, VK_NULL_HANDLE, ai->memoryTypeIndex, mr.memoryRequirements.size, extra,
+                                      alloc, who, &mem);
+                }
+                if (r != VK_SUCCESS) {
+                    d->DestroyImage(d->handle, real, alloc);
+                    pthread_mutex_unlock(&w->lock);
+                    goto fail_buf;
+                }
+            }
         }
         w->memory = mem;
         replay_object_state(w, real);
@@ -1187,13 +1394,17 @@ void VKAPI_CALL nvhal_FreeMemory(VkDevice device, VkDeviceMemory memory, const V
         return;
     }
     struct ahb_mem *m = memory ? nvhal_hash_del(&ahb_mems, NVHAL_ND_U64(memory)) : NULL;
+    if (m && m->image) {
+        pthread_mutex_lock(&m->image->lock);
+        if (m->image->shadow && m->image->shadow->dst_map) {
+            m->image->shadow->dst_map = NULL;
+            if (d->cs.UnmapMemory) d->cs.UnmapMemory(device, memory);
+        }
+        m->image->memory = VK_NULL_HANDLE;
+        pthread_mutex_unlock(&m->image->lock);
+    }
     d->FreeMemory(device, memory, alloc);
     if (m) {
-        if (m->image) {
-            pthread_mutex_lock(&m->image->lock);
-            m->image->memory = VK_NULL_HANDLE;
-            pthread_mutex_unlock(&m->image->lock);
-        }
         ahb.release(m->buffer);
         NVHAL_TRACE("vkFreeMemory: AHB memory %p freed, AHB %p released", NVHAL_LOGH(memory), (void *)m->buffer);
         free(m);

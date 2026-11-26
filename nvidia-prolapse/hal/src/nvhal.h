@@ -469,6 +469,7 @@ VkResult nvhal_sc_bind(struct nvhal_device *d, VkImage wrapper, const VkNativeBu
  * unrealised wrapper yields VK_NULL_HANDLE (and an error log naming `what`, unless what is NULL:
  * for the calls where an image without memory is valid). */
 VkImage nvhal_image_xl(VkImage image, bool *hit, const char *what);
+bool nvhal_ahb_sync_shadow(VkImage image);
 /* true when no wrapper exists in the process: translators skip all lookups */
 bool nvhal_no_wrappers(void);
 /* for vkCreateImageView of an external-format wrapper with format UNDEFINED */

@@ -855,6 +855,20 @@ static VKAPI_ATTR void VKAPI_CALL xl_CmdPipelineBarrier(VkCommandBuffer cb, VkPi
     VkImageMemoryBarrier st[16];
     bool bad = false;
     const VkImageMemoryBarrier *t = ARR(im, ni, VkImageMemoryBarrier, image, st, &bad, "vkCmdPipelineBarrier");
+    if (!bad && t != im) {
+        VkImageMemoryBarrier *mt = (VkImageMemoryBarrier *)t;
+        for (uint32_t i = 0; i < ni; i++) {
+            if (nvhal_ahb_sync_shadow(im[i].image)) {
+                if (mt[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+                    mt[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+                    mt[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+                    mt[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT) {
+                    mt[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    mt[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                }
+            }
+        }
+    }
     VkImageMemoryBarrier *owned;
     uint32_t na;
     const VkImageMemoryBarrier *ta = nvhal_astc_barriers(t, ni, &na, &owned);
@@ -885,6 +899,20 @@ static void xl_dep(const VkDependencyInfo *info, VkDependencyInfo *copy, VkImage
                    const VkImageMemoryBarrier2 **arr, VkImageMemoryBarrier2 **owned, bool *bad, const char *what) {
     *arr = xl_arr(info->pImageMemoryBarriers, info->imageMemoryBarrierCount, sizeof(VkImageMemoryBarrier2),
                   offsetof(VkImageMemoryBarrier2, image), st, st_bytes, bad, what);
+    if (!*bad && *arr != info->pImageMemoryBarriers) {
+        VkImageMemoryBarrier2 *mt = (VkImageMemoryBarrier2 *)*arr;
+        for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
+            if (nvhal_ahb_sync_shadow(info->pImageMemoryBarriers[i].image)) {
+                if (mt[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+                    mt[i].srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT ||
+                    mt[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
+                    mt[i].dstQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT) {
+                    mt[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    mt[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                }
+            }
+        }
+    }
     *copy = *info;
     copy->pImageMemoryBarriers = nvhal_astc_barriers2(*arr, info->imageMemoryBarrierCount,
                                                       &copy->imageMemoryBarrierCount, owned);
