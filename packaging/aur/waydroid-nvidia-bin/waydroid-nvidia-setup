@@ -256,8 +256,9 @@ props_before = dict(props)
 log = lambda text: print("   " + text, file=sys.stderr)
 # Old gralloc overrides (the software-rendering workaround ro.hardware.gralloc=default, gralloc.gbm.legacy of
 # migrated installs) block the guest's minigbm selection and crash-loop SurfaceFlinger (issue #1).
+# Keep ro.hardware.gralloc=minigbm_gbm_mesa (needed by Android 14+/17 vendor images without gralloc.gbm.so).
 for k in list(props):
-    if k == "ro.hardware.gralloc" or k.startswith("gralloc."):
+    if (k == "ro.hardware.gralloc" and props[k] != "minigbm_gbm_mesa") or k.startswith("gralloc."):
         log("removing stale gralloc override: {} = {}".format(k, props[k]))
         del props[k]
 values = {
@@ -326,11 +327,31 @@ install_guest_stack() {   # validate the layout-2 guest files (ANGLE, hwcomposer
     echo "   ELF headers, ABIs and SONAMEs verified"
 }
 copy_guest_stack() {      # ... and install them into $NV_GUEST
-    local rel
+    local rel images vimg mnt pkg_sym vnd_sym
     say "installing the guest stack into $NV_GUEST"
     install -d -m 0755 "$NV_GUEST"
     for rel in "${GUEST_LIBS[@]}"; do install -Dm 0644 "$GUEST/$rel" "$NV_GUEST/$rel"; done
     for rel in "${GUEST_BINS[@]}"; do install -Dm 0755 "$GUEST/$rel" "$NV_GUEST/$rel"; done
+    # Packaged hwcomposer.waydroid.so is built for LineageOS 20 (Android 13 libui ABI). If vendor.img ships a
+    # hwcomposer.waydroid.so with a different GraphicBufferMapper::lock ABI (Android 14+/17), use vendor.img's copy
+    # so composer@2.1-service does not fail dlopen.
+    images=$(python3 -I -c 'import configparser,sys; c=configparser.ConfigParser(); c.read(sys.argv[1]); print(c.get("waydroid","images_path",fallback="/var/lib/waydroid/images"))' "$CFG")
+    vimg="$images/vendor.img"
+    if [ -f "$vimg" ]; then
+        mnt=$(mktemp -d)
+        if mount -o loop,ro "$vimg" "$mnt" 2>/dev/null; then
+            if [ -f "$mnt/lib64/hw/hwcomposer.waydroid.so" ]; then
+                pkg_sym=$(readelf -sW "$NV_GUEST/vendor/lib64/hw/hwcomposer.waydroid.so" 2>/dev/null | awk '/GraphicBufferMapper4lock/{s=$NF} END{print s}')
+                vnd_sym=$(readelf -sW "$mnt/lib64/hw/hwcomposer.waydroid.so" 2>/dev/null | awk '/GraphicBufferMapper4lock/{s=$NF} END{print s}')
+                if [ -n "$pkg_sym" ] && [ -n "$vnd_sym" ] && [ "$pkg_sym" != "$vnd_sym" ]; then
+                    echo "   vendor.img hwcomposer ABI differs from packaged A13 build; using vendor.img hwcomposer.waydroid.so"
+                    install -Dm 0644 "$mnt/lib64/hw/hwcomposer.waydroid.so" "$NV_GUEST/vendor/lib64/hw/hwcomposer.waydroid.so"
+                fi
+            fi
+            umount "$mnt" 2>/dev/null || true
+        fi
+        rmdir "$mnt" 2>/dev/null || true
+    fi
 }
 
 if [ "$MODE" = glibc-shim ]; then

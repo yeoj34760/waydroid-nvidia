@@ -223,9 +223,24 @@ if has_stage imagelibs; then
             echo "  link stubs from the pinned OTA images"
         fi
         rm -rf "$R"; mkdir -p "$R/system" "$R/apex/com.android.vndk.v33" "$R/vendor"
-        debugfs -R "rdump /system/lib64 $R/system" "$SYSIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
-        debugfs -R "rdump /system/apex/com.android.vndk.v33/lib64 $R/apex/com.android.vndk.v33" "$SYSIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
-        debugfs -R "rdump /lib64 $R/vendor" "$VENIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
+        if file -b "$SYSIMG" 2>/dev/null | grep -qi erofs; then
+            mnt=$(mktemp -d)
+            sudo -n mount -t erofs -o loop,ro "$SYSIMG" "$mnt" || { rmdir "$mnt"; die "failed to mount EROFS $SYSIMG"; }
+            cp -a "$mnt/system/lib64" "$R/system/"
+            [ -d "$mnt/system/apex/com.android.vndk.v33/lib64" ] && cp -a "$mnt/system/apex/com.android.vndk.v33/lib64" "$R/apex/com.android.vndk.v33/" || true
+            sudo -n umount "$mnt" && rmdir "$mnt"
+        else
+            debugfs -R "rdump /system/lib64 $R/system" "$SYSIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
+            debugfs -R "rdump /system/apex/com.android.vndk.v33/lib64 $R/apex/com.android.vndk.v33" "$SYSIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
+        fi
+        if file -b "$VENIMG" 2>/dev/null | grep -qi erofs; then
+            mnt=$(mktemp -d)
+            sudo -n mount -t erofs -o loop,ro "$VENIMG" "$mnt" || { rmdir "$mnt"; die "failed to mount EROFS $VENIMG"; }
+            cp -a "$mnt/lib64" "$R/vendor/"
+            sudo -n umount "$mnt" && rmdir "$mnt"
+        else
+            debugfs -R "rdump /lib64 $R/vendor" "$VENIMG" 2>&1 | grep -v -e '^debugfs' -e 'Operation not permitted while changing ownership' || true
+        fi
         for lib in "$R/vendor/lib64/vendor.waydroid.display@1.0.so" "$R/system/lib64/libhidlbase.so"; do
             [ -f "$lib" ] || die "expected $lib missing after extraction"
         done

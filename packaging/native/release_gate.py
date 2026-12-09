@@ -23,6 +23,7 @@ Any failure raises RuntimeError naming the failing case, its log and the remedy;
 The records returned have the shape dev/source-native's manifest (format 3) requires, with
 "runner" naming this packaged gate.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -30,7 +31,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
+import zipfile
 
 REPO = Path(__file__).resolve().parents[2]
 BUNDLE = Path('/usr/lib/waydroid-nvidia/native/release')
@@ -194,10 +197,90 @@ def needed(path, leaf_ok=False, remedy=REMEDY_BUNDLE):
     return names
 
 
+def _is_erofs(image):
+    try:
+        with open(image, 'rb') as f:
+            f.seek(1024)
+            return f.read(4) == b'\xe2\xe1\xf5\xe0'
+    except OSError:
+        return False
+
+
 def _dump(image, source, dest):
     dest.unlink(missing_ok=True)
     subprocess.run(['debugfs', '-R', f'dump {source} {dest}', str(image)], capture_output=True, check=True)
     return dest.is_file() and dest.stat().st_size > 0
+
+
+@contextlib.contextmanager
+def _open_image(image):
+    """Return a dump(source, dest) -> bool reader supporting ext2/3/4, EROFS and non-flattened .apex files."""
+    image = Path(image)
+    tmp = tempfile.TemporaryDirectory(prefix='waydroid-gate-img-')
+    tmp_path = Path(tmp.name)
+    mounts = []
+    apex_payloads = {}
+
+    def _mount_ro(img_path, fstype=None):
+        mnt = tmp_path / f'mnt-{len(mounts)}'
+        mnt.mkdir()
+        cmd = ['mount'] + (['-t', fstype] if fstype else []) + ['-o', 'loop,ro', str(img_path), str(mnt)]
+        subprocess.run(cmd, capture_output=True, check=True)
+        mounts.append(mnt)
+        return mnt
+
+    def _copy_from_mount(mnt, rel, dest):
+        dest.unlink(missing_ok=True)
+        p = mnt / rel.lstrip('/')
+        if p.is_file() and not p.is_symlink():
+            shutil.copyfile(p, dest)
+            return dest.is_file() and dest.stat().st_size > 0
+        return False
+
+    try:
+        root_mnt = _mount_ro(image, 'erofs') if _is_erofs(image) else None
+
+        def _dump_raw(source, dest):
+            if root_mnt is not None:
+                return _copy_from_mount(root_mnt, source, dest)
+            return _dump(image, source, dest)
+
+        def _apex_payload(apex_name):
+            if apex_name in apex_payloads:
+                return apex_payloads[apex_name]
+            apex_file = tmp_path / f'{apex_name}.apex'
+            if not _dump_raw(f'/system/apex/{apex_name}.apex', apex_file):
+                apex_payloads[apex_name] = None
+                return None
+            payload_img = tmp_path / f'{apex_name}.img'
+            with zipfile.ZipFile(apex_file) as zf:
+                if 'apex_payload.img' not in zf.namelist():
+                    apex_payloads[apex_name] = None
+                    return None
+                with zf.open('apex_payload.img') as src, open(payload_img, 'wb') as out:
+                    shutil.copyfileobj(src, out)
+            entry = ('mnt', _mount_ro(payload_img, 'erofs')) if _is_erofs(payload_img) else ('ext', payload_img)
+            apex_payloads[apex_name] = entry
+            return entry
+
+        def dump(source, dest):
+            if _dump_raw(source, dest):
+                return True
+            m = re.match(r'^/system/apex/([^/]+)/(.+)$', source)
+            if m:
+                entry = _apex_payload(m.group(1))
+                if entry is not None:
+                    kind, obj = entry
+                    if kind == 'mnt':
+                        return _copy_from_mount(obj, m.group(2), dest)
+                    return _dump(obj, '/' + m.group(2), dest)
+            return False
+
+        yield dump
+    finally:
+        for mnt in reversed(mounts):
+            subprocess.run(['umount', str(mnt)], capture_output=True)
+        tmp.cleanup()
 
 
 def extract_runtime(system_img, dest, sub, roots, provided):
@@ -207,35 +290,36 @@ def extract_runtime(system_img, dest, sub, roots, provided):
     dest.mkdir(parents=True, exist_ok=True)
     origin = {}
     linker = 'linker64' if bits == 64 else 'linker'
-    if not _dump(system_img, f'/system/apex/com.android.runtime/bin/{linker}', dest / linker) or \
-            elf_bits(dest / linker) != bits:
-        raise RuntimeError(f'{system_img} has no ELF{bits} /system/apex/com.android.runtime/bin/{linker}; the gate '
-                           'runs its programs with the image\'s own bionic linker (is this a Waydroid x86_64 image?)')
-    (dest / linker).chmod(0o755)
-    origin[linker] = f'/system/apex/com.android.runtime/bin/{linker}'
-    pending, seen = list(roots), set(provided)
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        if '/' in name or name in ('.', '..'):
-            raise RuntimeError(f'invalid DT_NEEDED name {name!r}')
-        candidates = [f'/system/{sub}/{name}', f'/system/apex/com.android.vndk.v33/{sub}/{name}',
-                      f'/system/apex/com.android.vndk.current/{sub}/{name}']
-        if name in BIONIC:
-            candidates.insert(0, f'/system/apex/com.android.runtime/{sub}/bionic/{name}')
-        for source in candidates:
-            if _dump(system_img, source, dest / name) and elf_bits(dest / name) == bits:
-                origin[name] = source
-                pending += needed(dest / name, leaf_ok=True, remedy=f'{source} in {system_img}; re-download the '
-                                  'images: sudo waydroid init -f')
-                break
-        else:
-            (dest / name).unlink(missing_ok=True)
-            raise RuntimeError(f'{system_img} provides no ELF{bits} {name} (looked in {", ".join(candidates)}); '
-                               'the release payload needs it. Is /var/lib/waydroid/images the official LineageOS 20 '
-                               'x86_64 image? (waydroid init -f)')
+    with _open_image(system_img) as dump:
+        if not dump(f'/system/apex/com.android.runtime/bin/{linker}', dest / linker) or \
+                elf_bits(dest / linker) != bits:
+            raise RuntimeError(f'{system_img} has no ELF{bits} /system/apex/com.android.runtime/bin/{linker}; the gate '
+                               'runs its programs with the image\'s own bionic linker (is this a Waydroid x86_64 image?)')
+        (dest / linker).chmod(0o755)
+        origin[linker] = f'/system/apex/com.android.runtime/bin/{linker}'
+        pending, seen = list(roots), set(provided)
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            if '/' in name or name in ('.', '..'):
+                raise RuntimeError(f'invalid DT_NEEDED name {name!r}')
+            candidates = [f'/system/{sub}/{name}', f'/system/apex/com.android.vndk.v33/{sub}/{name}',
+                          f'/system/apex/com.android.vndk.current/{sub}/{name}']
+            if name in BIONIC:
+                candidates.insert(0, f'/system/apex/com.android.runtime/{sub}/bionic/{name}')
+            for source in candidates:
+                if dump(source, dest / name) and elf_bits(dest / name) == bits:
+                    origin[name] = source
+                    pending += needed(dest / name, leaf_ok=True, remedy=f'{source} in {system_img}; re-download the '
+                                      'images: sudo waydroid init -f')
+                    break
+            else:
+                (dest / name).unlink(missing_ok=True)
+                raise RuntimeError(f'{system_img} provides no ELF{bits} {name} (looked in {", ".join(candidates)}); '
+                                   'the release payload needs it. Is /var/lib/waydroid/images the official LineageOS 20 '
+                                   'x86_64 image? (waydroid init -f)')
     return origin
 
 
